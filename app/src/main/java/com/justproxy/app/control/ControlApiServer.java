@@ -40,6 +40,7 @@ public final class ControlApiServer implements AutoCloseable {
     }
 
     private static final int MAX_HEADER_BYTES = 16 * 1024;
+    private static final int MAX_IGNORED_BODY_BYTES = 16 * 1024;
     static final int CLIENT_THREADS = 4;
     static final int CLIENT_QUEUE_CAPACITY = 8;
     private final InetAddress bindAddress;
@@ -148,11 +149,18 @@ public final class ControlApiServer implements AutoCloseable {
 
     private void handle(Socket client) {
         try (Socket socket = client) {
-            Request request = readRequest(socket.getInputStream());
+            InputStream input = socket.getInputStream();
+            Request request = readRequest(input);
             if (request == null) {
                 write(socket, 400, jsonError("bad_request"));
                 return;
             }
+            if ("100-continue".equalsIgnoreCase(request.headers.get("expect"))) {
+                // This caller sends its body only after an interim answer.
+                socket.getOutputStream().write("HTTP/1.1 100 Continue\r\n\r\n"
+                        .getBytes(StandardCharsets.US_ASCII));
+            }
+            discardBody(input, request.headers.get("content-length"));
             if (!authenticated(request.headers.get("authorization"))) {
                 write(socket, 401, jsonError("unauthorized"));
                 return;
@@ -219,6 +227,23 @@ public final class ControlApiServer implements AutoCloseable {
         return new Request(first[0].toUpperCase(Locale.ROOT), path, headers);
     }
 
+    /**
+     * No action takes a body, but clients send one. Closing a socket with unread bytes makes
+     * the kernel reset the connection, and the caller then loses the answer.
+     */
+    private static void discardBody(InputStream input, String contentLength) throws IOException {
+        long remaining;
+        try {
+            remaining = contentLength == null ? 0L : Long.parseLong(contentLength);
+        } catch (NumberFormatException invalid) {
+            return;
+        }
+        remaining = Math.min(remaining, MAX_IGNORED_BODY_BYTES);
+        while (remaining-- > 0 && input.read() >= 0) {
+            // Nothing to do with it.
+        }
+    }
+
     private static void write(Socket socket, int status, String json) throws IOException {
         byte[] body = json.getBytes(StandardCharsets.UTF_8);
         String reason = status == 200 ? "OK" : status == 400 ? "Bad Request"
@@ -228,9 +253,11 @@ public final class ControlApiServer implements AutoCloseable {
                 + "Cache-Control: no-store\r\n"
                 + "Connection: close\r\n"
                 + "Content-Length: " + body.length + "\r\n\r\n";
+        ByteArrayOutputStream response = new ByteArrayOutputStream();
+        response.write(headers.getBytes(StandardCharsets.ISO_8859_1));
+        response.write(body);
         OutputStream output = socket.getOutputStream();
-        output.write(headers.getBytes(StandardCharsets.ISO_8859_1));
-        output.write(body);
+        output.write(response.toByteArray());
         output.flush();
     }
 

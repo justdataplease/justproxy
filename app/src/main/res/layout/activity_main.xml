@@ -1,10 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+<!-- The frame takes the system bar and keyboard insets, so the ScrollView really gets smaller
+     and scrolls to the field being edited. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/navy"
-    android:fillViewport="true"
     android:fitsSystemWindows="true">
+
+<ScrollView
+    android:id="@+id/mainScroll"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -153,6 +160,14 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="WireGuard gateway - Beta" />
+
+                <Switch
+                    style="@style/JustProxy.Switch"
+                    android:id="@+id/wireGuardEnabledSwitch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="Enable WireGuard gateway (full computer traffic)" />
 
                 <TextView
                     android:id="@+id/wireGuardStatusText"
@@ -537,19 +552,21 @@
                     android:layout_height="wrap_content"
                     android:text="Controls" />
 
-                <Switch
-                    style="@style/JustProxy.Switch"
-                    android:id="@+id/wireGuardEnabledSwitch"
+                <TextView
+                    style="@style/JustProxy.Caption"
+                    android:id="@+id/settingsLockedText"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="Enable WireGuard gateway (full computer traffic)" />
+                    android:layout_marginTop="6dp"
+                    android:text="Stop JustProxy to change settings."
+                    android:visibility="gone" />
 
                 <Switch
                     style="@style/JustProxy.Switch"
                     android:id="@+id/legacyProxyEnabledSwitch"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
                     android:checked="true"
                     android:text="Enable legacy HTTP / SOCKS5 proxy" />
 
@@ -615,3 +632,4 @@
         </LinearLayout>
     </LinearLayout>
 </ScrollView>
+</FrameLayout>

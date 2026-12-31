@@ -51,17 +51,23 @@ fn ipv6_is_public(address: Ipv6Addr) -> bool {
     let octets = address.octets();
 
     // The well-known NAT64 prefix is globally routed through the selected
-    // Android network even though it is outside 2000::/3.
+    // Android network even though it is outside 2000::/3. The IPv4 address
+    // inside it has to be public as well.
     if octets[..12] == [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0] {
-        return true;
+        return ipv4_is_public(Ipv4Addr::new(
+            octets[12], octets[13], octets[14], octets[15],
+        ));
+    }
+    if octets[..2] == [0x20, 0x02] {
+        // 6to4 carries its IPv4 gateway in the next four bytes.
+        return ipv4_is_public(Ipv4Addr::new(octets[2], octets[3], octets[4], octets[5]));
     }
 
     // Global unicast. Exclude documentation, benchmarking, and ORCHID ranges.
     if (octets[0] & 0xe0) == 0x20 {
         if octets[..4] == [0x20, 0x01, 0x0d, 0xb8]
             || octets[..6] == [0x20, 0x01, 0x00, 0x02, 0, 0]
-            || (octets[0] == 0x20 && octets[1] == 0x01 && (octets[2] & 0xf0) == 0x10)
-            || (octets[0] == 0x20 && octets[1] == 0x01 && (octets[2] & 0xf0) == 0x20)
+            || (octets[..3] == [0x20, 0x01, 0x00] && matches!(octets[3] & 0xf0, 0x10 | 0x20))
         {
             return false;
         }
@@ -102,6 +108,10 @@ mod tests {
             "fe80::1",
             "fd00::1",
             "2001:db8::1",
+            "2001:10::1",
+            "2001:20::1",
+            "64:ff9b::c0a8:101",
+            "2002:c0a8:101::1",
         ] {
             assert!(!destination_is_allowed(address.parse().unwrap(), 443));
         }
@@ -111,10 +121,9 @@ mod tests {
             "2606:4700:4700::1111".parse().unwrap(),
             53
         ));
-        assert!(destination_is_allowed(
-            "64:ff9b::0808:0808".parse().unwrap(),
-            53
-        ));
+        for address in ["64:ff9b::0808:0808", "2002:808:808::1", "2001:19f0::1"] {
+            assert!(destination_is_allowed(address.parse().unwrap(), 53));
+        }
     }
 
     #[test]

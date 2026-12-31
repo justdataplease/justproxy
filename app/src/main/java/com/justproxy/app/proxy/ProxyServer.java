@@ -35,7 +35,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * UDP ASSOCIATE and BIND are intentionally unsupported.
  */
 public final class ProxyServer implements AutoCloseable {
-    private static final long SHUTDOWN_WAIT_MILLIS = 5_000L;
+    // Open relays end as soon as their sockets close. Only a worker that is still resolving or
+    // connecting takes longer, and Stop must not wait for it.
+    private static final long SHUTDOWN_WAIT_MILLIS = 1_000L;
 
     private final ProxyServerConfig config;
     private final ProxyAnalyticsListener analyticsListener;

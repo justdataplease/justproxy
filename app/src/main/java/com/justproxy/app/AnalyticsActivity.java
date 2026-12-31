@@ -6,6 +6,7 @@ import android.graphics.Typeface;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -32,7 +33,12 @@ public final class AnalyticsActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         store = new AnalyticsStore(this);
-        setContentView(buildContent());
+        // Android 15 draws apps behind the system bars. The frame keeps the content clear of them.
+        FrameLayout frame = new FrameLayout(this);
+        frame.setFitsSystemWindows(true);
+        frame.setBackgroundColor(getColor(R.color.navy));
+        frame.addView(buildContent());
+        setContentView(frame);
         load();
     }
 
@@ -46,10 +52,9 @@ public final class AnalyticsActivity extends Activity {
 
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        Button back = new Button(this);
-        back.setText("Back");
+        Button back = button("Back");
         back.setOnClickListener(view -> finish());
-        top.addView(back, new LinearLayout.LayoutParams(dp(88), dp(48)));
+        top.addView(back);
         TextView title = title("Traffic & IP history");
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
@@ -82,27 +87,37 @@ public final class AnalyticsActivity extends Activity {
         root.addView(sessionsCard, cardParams());
 
         LinearLayout actions = new LinearLayout(this);
-        Button refresh = new Button(this);
-        refresh.setText("Refresh");
+        Button refresh = button("Refresh");
         refresh.setOnClickListener(view -> load());
         actions.addView(refresh, weighted());
-        Button clear = new Button(this);
-        clear.setText("Clear history");
+        Button clear = button("Clear history");
         clear.setOnClickListener(view -> confirmClear());
         LinearLayout.LayoutParams clearParams = weighted();
         clearParams.setMarginStart(dp(8));
         actions.addView(clear, clearParams);
-        root.addView(actions, matchWrap());
+        root.addView(actions, cardParams());
         return scroll;
     }
 
     private void load() {
+        if (isDestroyed()) return;
         summaryView.setText("Loading...");
-        worker.execute(() -> {
+        execute(() -> {
             AnalyticsSummary summary = store.getSummary();
             List<PublicIpObservation> ips = store.getPublicIpHistory(50);
             List<ProxySessionRecord> sessions = store.getRecentSessions(50);
             runOnUiThread(() -> render(summary, ips, sessions));
+        });
+    }
+
+    /** A storage error must not end the process: the gateway runs in it. */
+    private void execute(Runnable task) {
+        worker.execute(() -> {
+            try {
+                task.run();
+            } catch (RuntimeException exception) {
+                runOnUiThread(() -> summaryView.setText("The history could not be read."));
+            }
         });
     }
 
@@ -152,10 +167,16 @@ public final class AnalyticsActivity extends Activity {
                 .setTitle("Clear traffic and IP history?")
                 .setMessage("This permanently removes all locally stored session metadata, byte totals, and public-IP observations.")
                 .setNegativeButton("Cancel", null)
-                .setPositiveButton("Clear", (dialog, which) -> worker.execute(() -> {
+                .setPositiveButton("Clear", (dialog, which) -> execute(() -> {
                     store.clearAll();
                     runOnUiThread(this::load);
                 })).show();
+    }
+
+    private Button button(String label) {
+        Button view = new Button(this, null, 0, R.style.JustProxy_Button);
+        view.setText(label);
+        return view;
     }
 
     private LinearLayout card() {
@@ -208,7 +229,7 @@ public final class AnalyticsActivity extends Activity {
     }
 
     private LinearLayout.LayoutParams weighted() {
-        return new LinearLayout.LayoutParams(0, dp(48), 1);
+        return new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
     }
 
     private int dp(int value) {

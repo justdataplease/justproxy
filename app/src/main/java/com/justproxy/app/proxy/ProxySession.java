@@ -12,6 +12,8 @@ final class ProxySession {
     private final String clientAddress;
     private final long startedAtEpochMillis;
     private final AtomicLong lastActivityAtEpochMillis;
+    // Android corrects the wall clock, often right after airplane mode. Idle time must not jump.
+    private volatile long lastActivityNanos = System.nanoTime();
     private final AtomicLong bytesUploaded = new AtomicLong();
     private final AtomicLong bytesDownloaded = new AtomicLong();
     private final AtomicLong lastPublishedAtEpochMillis = new AtomicLong();
@@ -30,7 +32,8 @@ final class ProxySession {
         this.owner = owner;
         this.id = id;
         this.clientSocket = clientSocket;
-        this.clientAddress = String.valueOf(clientSocket.getRemoteSocketAddress());
+        String remote = String.valueOf(clientSocket.getRemoteSocketAddress());
+        this.clientAddress = remote.startsWith("/") ? remote.substring(1) : remote;
         this.startedAtEpochMillis = System.currentTimeMillis();
         this.lastActivityAtEpochMillis = new AtomicLong(startedAtEpochMillis);
     }
@@ -90,10 +93,11 @@ final class ProxySession {
 
     void touch() {
         lastActivityAtEpochMillis.set(System.currentTimeMillis());
+        lastActivityNanos = System.nanoTime();
     }
 
-    boolean isIdle(long nowEpochMillis, int idleTimeoutMillis) {
-        return nowEpochMillis - lastActivityAtEpochMillis.get() >= idleTimeoutMillis;
+    boolean isIdle(int idleTimeoutMillis) {
+        return System.nanoTime() - lastActivityNanos >= idleTimeoutMillis * 1_000_000L;
     }
 
     boolean shouldPublish(long nowEpochMillis) {
@@ -118,7 +122,7 @@ final class ProxySession {
 
     void finish(SessionCloseReason reason) {
         closeReason = reason;
-        endedAtEpochMillis = System.currentTimeMillis();
+        endedAtEpochMillis = Math.max(startedAtEpochMillis, System.currentTimeMillis());
         lastActivityAtEpochMillis.set(endedAtEpochMillis);
     }
 

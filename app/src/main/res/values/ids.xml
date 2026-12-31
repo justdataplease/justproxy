@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Views built in code keep their content on rotation only when they have a fixed id. -->
+    <item name="peerNameInput" type="id" />
+    <item name="endpointSpinner" type="id" />
+</resources>

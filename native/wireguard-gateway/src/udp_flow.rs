@@ -18,6 +18,10 @@ use tokio::{
 use crate::{network::NetworkBinding, stats::GatewayStats};
 
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(92);
+// Resolvers use a new port for every question. Keeping each of those flows for
+// the full time would use up the flow limit while browsing.
+const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const DNS_PORT: u16 = 53;
 const TEAR_OFF_ALLOCATION_SIZE: usize = 65_536;
 
 pub(crate) async fn serve_udp(
@@ -47,8 +51,14 @@ pub(crate) async fn serve_udp(
         Timeout,
     }
 
+    let mut only_dns = true;
+    let mut sent_any = false;
     loop {
-        let idle = tokio::time::sleep(UDP_IDLE_TIMEOUT);
+        let idle = tokio::time::sleep(if only_dns {
+            DNS_IDLE_TIMEOUT
+        } else {
+            UDP_IDLE_TIMEOUT
+        });
         tokio::pin!(idle);
         let outcome = tokio::select! {
             packet = rx_from_peer.recv() => SelectOutcome::FromPeer(packet),
@@ -82,8 +92,21 @@ pub(crate) async fn serve_udp(
                     continue;
                 }
                 let target = SocketAddr::new(destination.into(), udp.dst_port());
-                let sent = upstream_socket.send_to(udp.payload(), target).await?;
-                stats.add_uploaded(sent);
+                only_dns &= udp.dst_port() == DNS_PORT;
+                // One unreachable destination must not end the flow: the same
+                // client port may be talking to others.
+                match upstream_socket.send_to(udp.payload(), target).await {
+                    Ok(sent) => {
+                        sent_any = true;
+                        stats.add_uploaded(sent);
+                    }
+                    Err(error) => {
+                        stats.set_transient_error(format!("UDP send to {target}: {error}"));
+                        if !sent_any {
+                            break;
+                        }
+                    }
+                }
             }
             SelectOutcome::FromInternet(Err(error)) => {
                 stats.set_transient_error(format!("UDP receive: {error}"));

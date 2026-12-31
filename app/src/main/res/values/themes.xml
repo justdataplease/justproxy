@@ -50,7 +50,7 @@
         <item name="android:paddingBottom">6dp</item>
         <item name="android:switchPadding">14dp</item>
         <item name="android:textSize">14sp</item>
-        <item name="android:textColor">@color/navy</item>
+        <item name="android:textColor">@color/button_secondary_text</item>
     </style>
 
     <style name="JustProxy.Input" parent="android:style/Widget.Material.EditText">

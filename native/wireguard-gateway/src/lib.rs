@@ -302,8 +302,22 @@ async fn run_gateway(
 
 #[cfg(test)]
 mod tests {
-    use super::{generate_key_pair, GatewayConfig};
+    use super::{generate_key_pair, parse_key, Gateway, GatewayConfig};
     use base64::Engine;
+    use boringtun::{
+        noise::{Tunn, TunnResult},
+        x25519::{PublicKey, StaticSecret},
+    };
+    use smoltcp::{
+        phy::ChecksumCapabilities,
+        wire::{
+            IpAddress, IpProtocol, IpRepr, Ipv4Packet, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
+        },
+    };
+    use std::{
+        net::{IpAddr, UdpSocket},
+        time::Duration,
+    };
 
     fn valid_json(network_handle: u64) -> String {
         let gateway = generate_key_pair().unwrap();
@@ -346,5 +360,138 @@ mod tests {
     fn public_inner_addresses_are_rejected() {
         let json = valid_json(42).replace("10.66.0.2", "8.8.8.8");
         assert!(GatewayConfig::from_json(&json).unwrap().validate().is_err());
+    }
+
+    /// The computer's side of the tunnel.
+    struct Computer {
+        tunnel: Tunn,
+        socket: UdpSocket,
+    }
+
+    impl Computer {
+        fn send(&self, datagram: &[u8]) {
+            self.socket.send(datagram).unwrap();
+        }
+
+        /// Handles one datagram and returns the IP packet it carried, if any.
+        fn receive(&mut self) -> Option<Vec<u8>> {
+            let mut datagram = [0_u8; 2_048];
+            let mut scratch = [0_u8; 2_048];
+            let length = self.socket.recv(&mut datagram).expect("gateway is silent");
+            match self
+                .tunnel
+                .decapsulate(None, &datagram[..length], &mut scratch)
+            {
+                TunnResult::WriteToNetwork(reply) => {
+                    self.socket.send(reply).unwrap();
+                    None
+                }
+                TunnResult::WriteToTunnelV4(packet, _) => Some(packet.to_vec()),
+                TunnResult::Done => None,
+                other => panic!("unexpected tunnel result {other:?}"),
+            }
+        }
+    }
+
+    fn tcp_ack_from_an_old_connection() -> Vec<u8> {
+        let source: IpAddress = "10.66.0.2".parse::<IpAddr>().unwrap().into();
+        let destination: IpAddress = "1.1.1.1".parse::<IpAddr>().unwrap().into();
+        let tcp = TcpRepr {
+            src_port: 50_000,
+            dst_port: 443,
+            control: TcpControl::Psh,
+            seq_number: TcpSeqNumber(1_000),
+            ack_number: Some(TcpSeqNumber(2_000)),
+            window_len: 1_024,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            payload: b"hello",
+        };
+        let checksums = ChecksumCapabilities::default();
+        let ip = IpRepr::new(source, destination, IpProtocol::Tcp, tcp.buffer_len(), 64);
+        let mut packet = vec![0_u8; ip.buffer_len()];
+        ip.emit(&mut packet[..], &checksums);
+        tcp.emit(
+            &mut TcpPacket::new_unchecked(&mut packet[ip.header_len()..]),
+            &source,
+            &destination,
+            &checksums,
+        );
+        packet
+    }
+
+    #[test]
+    fn restarted_gateway_restores_the_tunnel_and_resets_old_connections() {
+        let gateway_keys = generate_key_pair().unwrap();
+        let computer_keys = generate_key_pair().unwrap();
+        let port = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let start = || {
+            let json = format!(
+                r#"{{"private_key":"{}","peer_public_key":"{}","listen":"127.0.0.1:{port}","require_bound_network":false,"peer_ipv4":"10.66.0.2"}}"#,
+                gateway_keys.private_key, computer_keys.public_key
+            );
+            Gateway::start(GatewayConfig::from_json(&json).unwrap()).unwrap()
+        };
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(("127.0.0.1", port)).unwrap();
+        // WireGuard's own recovery takes about 15 seconds.
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut computer = Computer {
+            tunnel: Tunn::new(
+                StaticSecret::from(parse_key(&computer_keys.private_key, "private").unwrap()),
+                PublicKey::from(parse_key(&gateway_keys.public_key, "public").unwrap()),
+                None,
+                None,
+                1,
+                None,
+            )
+            .unwrap(),
+            socket,
+        };
+
+        let mut gateway = start();
+        let mut scratch = [0_u8; 2_048];
+        if let TunnResult::WriteToNetwork(packet) = computer
+            .tunnel
+            .format_handshake_initiation(&mut scratch, false)
+        {
+            computer.send(packet);
+        }
+        computer.receive();
+        assert!(computer.tunnel.time_since_last_handshake().is_some());
+
+        // A stranger on the same network must not become the peer.
+        let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+        stranger.send_to(&[], ("127.0.0.1", port)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+
+        gateway.stop().unwrap();
+        let mut gateway = start();
+
+        // The new gateway speaks first; the computer only answers.
+        computer.receive();
+        computer.receive();
+        match computer
+            .tunnel
+            .encapsulate(&tcp_ack_from_an_old_connection(), &mut scratch)
+        {
+            TunnResult::WriteToNetwork(packet) => computer.send(packet),
+            other => panic!("no session after the restart: {other:?}"),
+        }
+        let reply = computer.receive().expect("no answer to the old connection");
+        let ip = Ipv4Packet::new_checked(&reply[..]).unwrap();
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert!(tcp.rst());
+        assert_eq!((tcp.src_port(), tcp.dst_port()), (443, 50_000));
+        assert_eq!(tcp.seq_number(), TcpSeqNumber(2_000));
+        gateway.stop().unwrap();
     }
 }

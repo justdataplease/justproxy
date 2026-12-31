@@ -38,7 +38,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compact", action="store_true", help="print compact JSON"
     )
-    parser.add_argument("--version", action="version", version="%(prog)s 0.3.0b5")
+    parser.add_argument("--version", action="version", version="%(prog)s 0.3.0b6")
 
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status", help="show service and current-IP status")
@@ -134,7 +134,10 @@ def _environment(args: argparse.Namespace) -> Dict[str, str]:
             "set JUSTPROXY_PROXY_PASSWORD, pass --password, or provide the "
             "control token as the proxy-password default"
         )
-    host = args.host or urlsplit(args.base_url).hostname
+    try:
+        host = args.host or urlsplit(args.base_url).hostname
+    except ValueError as exc:
+        raise ConfigurationError("base_url is not a valid URL") from exc
     if not host:
         raise ConfigurationError(
             "could not determine proxy host; pass --host explicitly"

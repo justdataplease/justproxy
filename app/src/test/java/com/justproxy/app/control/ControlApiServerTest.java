@@ -108,6 +108,49 @@ public final class ControlApiServerTest {
     }
 
     @Test
+    public void readsTheRequestBodyBeforeItAnswers() throws Exception {
+        // Android resets a connection that is closed with unread data, and the caller then
+        // loses the answer. Desktop Java does not, so check the order instead.
+        for (String token : new String[] {"test-token", "wrong"}) {
+            try (Socket socket = connectSilently()) {
+                socket.getOutputStream().write(("POST /v1/rotate HTTP/1.1\r\n"
+                        + "Authorization: Bearer " + token + "\r\n"
+                        + "Content-Length: 2\r\n\r\n{").getBytes(StandardCharsets.UTF_8));
+                socket.setSoTimeout(200);
+                try {
+                    socket.getInputStream().read();
+                    throw new AssertionError("answered with a part of the request unread");
+                } catch (java.net.SocketTimeoutException stillReading) {
+                    // Expected.
+                }
+                socket.setSoTimeout(2_000);
+                socket.getOutputStream().write('}');
+                String response = read(socket.getInputStream());
+                assertTrue(response, response.endsWith("wrong".equals(token)
+                        ? "{\"error\":\"unauthorized\"}" : "{rotate:accepted}"));
+            }
+        }
+        assertEquals(1, rotations.get());
+    }
+
+    @Test
+    public void asksForTheBodyWhenTheCallerWaitsForThat() throws Exception {
+        try (Socket socket = connectSilently()) {
+            socket.setSoTimeout(2_000);
+            socket.getOutputStream().write(("POST /v1/rotate HTTP/1.1\r\n"
+                    + "Authorization: Bearer test-token\r\nExpect: 100-continue\r\n"
+                    + "Content-Length: 2\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+            byte[] interim = new byte["HTTP/1.1 100 Continue\r\n\r\n".length()];
+            new java.io.DataInputStream(socket.getInputStream()).readFully(interim);
+            assertEquals("HTTP/1.1 100 Continue\r\n\r\n",
+                    new String(interim, StandardCharsets.US_ASCII));
+            socket.getOutputStream().write("{}".getBytes(StandardCharsets.UTF_8));
+            assertTrue(read(socket.getInputStream()).endsWith("{rotate:accepted}"));
+        }
+        assertEquals(1, rotations.get());
+    }
+
+    @Test
     public void rejectsUnknownRouteWithoutLeakingDetails() throws Exception {
         Response response = request("GET", "/v1/unknown", "test-token");
         assertEquals(404, response.status);

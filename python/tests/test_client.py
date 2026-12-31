@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import socket
 import sys
 import threading
 import unittest
@@ -20,6 +21,7 @@ from justproxy_client import (  # noqa: E402
     IpRotationStatus,
     InvalidResponseError,
     JustProxyClient,
+    JustProxyConnectionError,
     RotationResult,
     WireGuardStatus,
     http_proxy_url,
@@ -475,6 +477,30 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 503)
         self.assertEqual(str(raised.exception), "HTTP 503: temporarily unavailable")
 
+    def test_broken_responses_raise_sdk_errors(self) -> None:
+        cases = {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{}": JustProxyConnectionError,
+            b"SSH-2.0-not-http\r\n": JustProxyConnectionError,
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 50\r\n\r\n{": AuthenticationError,
+        }
+        for answer, expected in cases.items():
+            with self.subTest(answer=answer), socket.create_server(
+                ("127.0.0.1", 0)
+            ) as server:
+
+                def serve() -> None:
+                    connection, _ = server.accept()
+                    with connection:
+                        connection.recv(4096)
+                        connection.sendall(answer)
+
+                thread = threading.Thread(target=serve, daemon=True)
+                thread.start()
+                url = "http://127.0.0.1:{0}".format(server.getsockname()[1])
+                with self.assertRaises(expected):
+                    JustProxyClient("token", url).status()
+                thread.join(5)
+
     def test_malformed_json_is_an_invalid_response(self) -> None:
         with FakeAPI() as api:
             api.responses[("GET", "/v1/status")] = (200, b"not-json")
@@ -562,6 +588,10 @@ class ClientTests(unittest.TestCase):
             JustProxyClient("token", "ftp://127.0.0.1:8283")
         with self.assertRaises(ConfigurationError):
             JustProxyClient("token", "http://127.0.0.1:8283?token=bad")
+        with self.assertRaises(ConfigurationError):
+            JustProxyClient("token", "http://127.0.0.1:82x3")
+        with self.assertRaises(ConfigurationError):
+            JustProxyClient("token", "http://[bad")
         with self.assertRaises(ConfigurationError):
             JustProxyClient("token", proxy_password="password-without-username")
 
@@ -750,6 +780,23 @@ class CLITests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertEqual(stdout.getvalue(), "")
         self.assertIn("JUSTPROXY_PROXY_USERNAME", stderr.getvalue())
+
+    def test_env_with_a_malformed_base_url_returns_a_clean_error(self) -> None:
+        stderr = io.StringIO()
+        with patch.dict(os.environ, {}, clear=True), redirect_stderr(stderr):
+            result = cli_main(
+                [
+                    "--base-url",
+                    "http://[bad",
+                    "--token",
+                    "control-token",
+                    "env",
+                    "--username",
+                    "proxy-user",
+                ]
+            )
+        self.assertEqual(result, 1)
+        self.assertIn("base_url is not a valid URL", stderr.getvalue())
 
     def test_missing_token_returns_a_clean_error(self) -> None:
         stdout = io.StringIO()

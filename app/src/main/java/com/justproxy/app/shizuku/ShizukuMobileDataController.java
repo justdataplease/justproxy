@@ -602,7 +602,7 @@ public final class ShizukuMobileDataController implements AutoCloseable {
                 publish(
                         State.PERMISSION_REQUIRED,
                         rationale
-                                ? "Explain why airplane-mode control needs Shizuku access"
+                                ? "Access was denied. Open Shizuku, Authorized applications, and allow JustProxy"
                                 : "Allow JustProxy in Shizuku",
                         false,
                         rationale);
@@ -718,8 +718,8 @@ public final class ShizukuMobileDataController implements AutoCloseable {
             return;
         }
 
-        // Drop only this controller's stale callback; never remove the shared daemon.
-        detachBindingWithoutRemoval();
+        // Shizuku shares one connection between the screen and the service. Detaching here
+        // would drop the connection the other one has just made; binding again is harmless.
         evaluateBinder();
     }
 

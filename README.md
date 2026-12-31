@@ -61,17 +61,17 @@ Legacy proxy traffic follows a separate local HTTP/SOCKS5 listener. HTTPS uses C
 
 ## Downloads
 
-The v0.3.0-beta.5 distribution fixes Shizuku IP rotation on Android 16 and newer, where every cycle previously failed with "Could not watch the cellular network". The distribution set is:
+The v0.3.0-beta.6 distribution makes **Reconnect** almost instant, keeps browsing smooth with many connections at once, and exports a profile that imports into WireGuard without renaming. The distribution set is:
 
-- `android/JustProxy-android-0.3.0-beta.5-debug.apk`
-- `python/justproxy_client-0.3.0b5-py3-none-any.whl`
-- `python/justproxy_client-0.3.0b5.tar.gz`
+- `android/JustProxy-android-0.3.0-beta.6-debug.apk`
+- `python/justproxy_client-0.3.0b6-py3-none-any.whl`
+- `python/justproxy_client-0.3.0b6.tar.gz`
 - `SHA256SUMS.txt`
 - [Artifact notes](dist/README.md)
 
 The repository includes all three versioned artifacts and their matching checksums. GitHub Releases publishes the same distribution set for each tagged release.
 
-GitHub Releases carries published release files. Android may warn because the APK uses a debug signing key. A beta APK produced by a different build runner may have a different debug-signing identity; if Android rejects an update, uninstall the old test build before installing the new one. Uninstalling clears JustProxy settings, analytics, credentials, and its stored peer, so export anything you need first. Verify the matching release's SHA-256 checksums before installing downloaded artifacts. Install an official WireGuard client separately from the [WireGuard installation page](https://www.wireguard.com/install/).
+GitHub Releases carries the same files as the `dist` folder. Android may warn because the APK uses a debug signing key. From beta.6 on, every release is signed with one fixed debug key, so later versions update in place. The APKs on the release pages of beta.5 and earlier were signed with a different key each time; if Android rejects the update, uninstall the old test build once before installing the new one. Uninstalling clears JustProxy settings, analytics, credentials, and its stored peer, so export anything you need first. Verify the matching release's SHA-256 checksums before installing downloaded artifacts. Install an official WireGuard client separately from the [WireGuard installation page](https://www.wireguard.com/install/).
 
 ## Quick start: WireGuard
 
@@ -84,7 +84,7 @@ The phone and client must be locally reachable over the same Wi-Fi LAN or the ph
 5. Open JustProxy and accept the safety notice.
 6. Leave the default WireGuard UDP port `51820` selected for the first setup.
 7. Tap **Create / export computer profile**, create the one peer, select the phone's current LAN/hotspot address, then export the `.conf` to a trusted location.
-8. Return to the main screen, enable **WireGuard gateway (full computer traffic)**, keep **Cellular-only egress (fail closed)** enabled, and tap **Start JustProxy**.
+8. Return to the main screen, turn on **Enable WireGuard gateway (full computer traffic)** in the WireGuard card, keep **Cellular-only egress (fail closed)** enabled, and tap **Start JustProxy**.
 9. Transfer the exported file securely to the client, import it into WireGuard, and activate the tunnel.
 
 The v0.3 beta accepts exactly one peer identity. Regenerating or revoking it immediately invalidates the old configuration after the gateway reloads. Do not run the same exported profile on multiple devices at the same time: they share one private key and inner address.
@@ -94,6 +94,8 @@ The v0.3 beta accepts exactly one peer identity. Regenerating or revoking it imm
 - **Windows or macOS:** open the official WireGuard app, choose **Import tunnel(s) from file**, select the exported `.conf`, then activate it.
 - **Android or iOS:** in the official WireGuard app choose **Add** and import from a file/archive. JustProxy does not currently export a QR code.
 - **Linux:** install WireGuard tools and bring the profile up with `sudo wg-quick up /path/to/JustProxy-PC.conf`.
+
+WireGuard names the tunnel after the file. The name may have up to 15 letters, digits, `.`, `-` or `_`, and no spaces. A second download is often saved as `JustProxy-PC (1).conf`; rename it before importing it.
 
 The profile routes `0.0.0.0/0` and `::/0`, assigns `10.66.0.2` and `fd66::2`, uses an MTU of 1280, and sends DNS to literal public resolvers through the tunnel.
 
@@ -105,6 +107,8 @@ The exported profile records the selected phone address and UDP port as a static
 
 - A phone hotspot normally provides the simplest direct local path.
 - On Wi-Fi, both devices must be on the same reachable LAN; a guest network, client/AP isolation, VLAN rules, or a local firewall may block device-to-device UDP.
+- If Android reports that the Wi-Fi has no Internet access, choose to stay connected or use the phone's hotspot. Otherwise Android may leave that Wi-Fi and the client loses the phone.
+- On Windows, the WireGuard app blocks the rest of the local network while a full tunnel is active, including the phone's own address. To reach the control API or the legacy proxy at the same time, use `adb forward` with `127.0.0.1`, or turn off **Block untunneled traffic (kill-switch)** for the tunnel.
 - If the phone's LAN address or WireGuard port changes, re-export the profile or edit its `Endpoint` in the WireGuard client.
 - JustProxy v0.3 does not provide NAT traversal, dynamic endpoint discovery, or a public relay.
 - Carrier CGNAT and mobile firewalls normally prevent an Internet client from initiating a connection to the phone. Direct remote use is not supported.
@@ -169,7 +173,7 @@ The result should match the public IP shown in JustProxy. With cellular-only ena
 Install the v0.3 beta wheel after it has been published to the distribution folder:
 
 ~~~powershell
-py -m pip install dist/python/justproxy_client-0.3.0b5-py3-none-any.whl
+py -m pip install dist/python/justproxy_client-0.3.0b6-py3-none-any.whl
 ~~~
 
 CLI examples:
@@ -186,7 +190,7 @@ justproxy --token PASSWORD env --username USERNAME --password PASSWORD --proxy-p
 justproxy --base-url http://192.168.43.1:8283 --token PASSWORD status
 ~~~
 
-The default control URL is http://127.0.0.1:8283. Global options such as `--base-url` and `--token` go before the subcommand. Every control command requires `--token` or `JUSTPROXY_TOKEN`. The `env` command also requires a proxy username; its proxy password defaults to the control token when `--password` and `JUSTPROXY_PROXY_PASSWORD` are omitted.
+The default control URL is http://127.0.0.1:8283. Global options such as `--base-url` and `--token` go before the subcommand. Every control command requires `--token` or `JUSTPROXY_TOKEN`. A password that starts with `-` has to be written as `--token=PASSWORD`. The `env` command also requires a proxy username; its proxy password defaults to the control token when `--password` and `JUSTPROXY_PROXY_PASSWORD` are omitted.
 
 Python example:
 
@@ -303,7 +307,7 @@ The public-IP check contacts https://api.ipify.org over the selected Android net
 | Airplane-mode hold | 1 to 10 seconds after cellular disconnects; default 1 second |
 | Rotate now | Requests one Shizuku airplane-mode cycle; unavailable while another cycle or recovery is active |
 | Idle timeout | Closes legacy proxy sessions with no activity |
-| Maximum connections | Bounds concurrent legacy proxy sessions |
+| Maximum connections | Bounds concurrent legacy proxy sessions; 1 to 64, default 64. Beta.5 and earlier started with 8, and an updated app keeps the saved value |
 | Data cap | Stops the run after the combined gateway/proxy MiB estimate; the run survives network flaps and resets on stop/start or process recreation |
 
 The WireGuard beta rejects private, loopback, link-local, multicast, documentation/test, and other non-public destinations, plus TCP/UDP port 25. The legacy proxy blocks unsafe local destinations and TCP port 25 by default; its advanced private-destination switch deliberately relaxes part of that policy.
@@ -376,7 +380,7 @@ The project includes integration tests for:
 
 - WireGuard key/profile validation, deterministic full-tunnel configuration rendering, encrypted peer-record codecs, and endpoint safety;
 - gateway status, combined run/data-cap accounting, and additive control API fields;
-- native WireGuard packet, policy, TCP/UDP, flow-limit, and fail-closed network-binding behavior;
+- native WireGuard packet, policy, TCP/UDP, flow-limit, gateway-restart, and fail-closed network-binding behavior;
 - HTTP CONNECT authentication, tunneling, and TCP half-close behavior;
 - plain HTTP rewriting and proxy-credential stripping;
 - SOCKS5 authentication and tunneling;
@@ -415,6 +419,7 @@ Run this checklist on at least one supported stock Pixel before publishing a v0.
 
 - WireGuard v0.3 supports one peer identity and one fixed pair of inner addresses. It is not a multi-user VPN server.
 - The WireGuard data plane supports inner IPv4/IPv6 TCP and UDP but not general ICMP; `ping` may fail even when web and UDP traffic work.
+- UDP datagrams larger than about 1230 bytes are not forwarded in either direction. Ordinary DNS, QUIC, calls, and games stay below that; a second VPN inside the tunnel needs a smaller MTU.
 - The profile endpoint is a local LAN/hotspot address. There is no NAT traversal, relay, roaming endpoint service, or direct remote-access mode.
 - Guest-Wi-Fi isolation, host firewalls, router rules, or a changed phone LAN address can prevent the WireGuard handshake.
 - Usable tunneled IPv6 depends on IPv6 service from the selected Android network.
@@ -426,7 +431,7 @@ Run this checklist on at least one supported stock Pixel before publishing a v0.
 - Shizuku IP rotation is disabled by default, initially targeted at stock Pixel/Android, requires cellular-only egress, and may be rejected by an OEM or device policy.
 - Non-root Shizuku must be started again after every reboot. If Shizuku or Android fails during the enabled window, airplane mode may require manual disabling despite JustProxy's finally-path restore and persisted recovery marker.
 - Airplane-mode cycling can interrupt Wi-Fi; a phone hotspot can stop and may not recover automatically. Prefer a shared trusted router with Pixel configured to keep Wi-Fi on in airplane mode.
-- The v0.3.0-beta.5 APK is a beta/debug build, not a Play Store production release.
+- The v0.3.0-beta.6 APK is a beta/debug build, not a Play Store production release.
 - Public-IP checking depends on the external ipify endpoint.
 - Battery optimization and aggressive manufacturer task killers may stop long-running background networking despite the foreground service.
 - JustProxy requests a sticky service restart after an ordinary Android process kill, but Android and

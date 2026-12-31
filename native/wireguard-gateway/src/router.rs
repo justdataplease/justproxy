@@ -20,6 +20,10 @@ use crate::{
     tcp_flow, udp_flow,
 };
 
+// Wi-Fi delivers packets in bursts. The queue has to hold a full 64 KB TCP
+// window of them, or uploads lose packets inside the phone.
+const FLOW_QUEUE_PACKETS: usize = 128;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum FlowKey {
     Tcp {
@@ -97,7 +101,13 @@ pub(crate) async fn run(
                 let _ = entry.get().try_send(packet);
             }
             Entry::Vacant(entry) => {
-                if initial_tcp_syn == Some(false) {
+                if let (FlowKey::Tcp { internet, .. }, Some(false)) = (key, initial_tcp_syn) {
+                    tcp_flow::reset_unknown_tcp(
+                        tx_to_wireguard.clone(),
+                        packet,
+                        internet,
+                        options.mtu,
+                    );
                     continue;
                 }
                 let (kind, at_capacity) = match key {
@@ -114,7 +124,7 @@ pub(crate) async fn run(
                     continue;
                 }
 
-                let (flow_tx, flow_rx) = channel(16);
+                let (flow_tx, flow_rx) = channel(FLOW_QUEUE_PACKETS);
                 let sender = entry.insert(flow_tx);
                 let outbound = tx_to_wireguard.clone();
                 let closed = closed_tx.clone();

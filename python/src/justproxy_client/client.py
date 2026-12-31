@@ -1,7 +1,7 @@
 """Synchronous, standard-library client for the JustProxy control API."""
 
 import json
-from http.client import HTTPResponse
+from http.client import HTTPException, HTTPResponse
 from typing import Any, Dict, Mapping, Optional, Tuple, Type, TypeVar
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -119,7 +119,11 @@ class JustProxyClient:
         if not isinstance(base_url, str) or not base_url.strip():
             raise ConfigurationError("base_url must not be empty")
         normalized = base_url.strip().rstrip("/")
-        parsed = urlsplit(normalized)
+        try:
+            parsed = urlsplit(normalized)
+            parsed.port  # Raises ValueError when it is not a valid port number.
+        except ValueError as exc:
+            raise ConfigurationError("base_url is not a valid URL") from exc
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ConfigurationError("base_url must be an absolute HTTP(S) URL")
         if parsed.username is not None or parsed.password is not None:
@@ -329,7 +333,7 @@ class JustProxyClient:
         headers = {
             "Accept": "application/json",
             "Authorization": "Bearer {0}".format(self.token),
-            "User-Agent": "justproxy-client/0.3.0b5",
+            "User-Agent": "justproxy-client/0.3.0b6",
         }
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -344,10 +348,13 @@ class JustProxyClient:
                 status_code = response.getcode()
                 response_body = response.read()
         except HTTPError as exc:
-            error_body = exc.read()
+            try:
+                error_body = exc.read()
+            except (OSError, HTTPException):
+                error_body = b""
             self._raise_api_error(exc.code, error_body)
             raise AssertionError("unreachable")
-        except (URLError, OSError) as exc:
+        except (URLError, OSError, HTTPException) as exc:
             reason = getattr(exc, "reason", exc)
             raise JustProxyConnectionError(
                 "could not reach {0}: {1}".format(self.base_url, reason)

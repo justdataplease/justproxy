@@ -1,7 +1,11 @@
 // Adapted from libwgslirpy 0.2.0, Copyright Vitaly Shukela.
 // Upstream license: MIT OR Apache-2.0. JustProxy modifications: MIT.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use boringtun::{
     noise::{Tunn, TunnResult},
@@ -17,6 +21,24 @@ use crate::stats::GatewayStats;
 
 const TEAR_OFF_ALLOCATION_SIZE: usize = 65_536;
 
+/// Where the peer was last authenticated. A reconnect starts a new gateway in
+/// the same process, and without this the computer would wait about 15 seconds
+/// before it noticed that its old session is gone.
+static LAST_PEER: Mutex<Option<([u8; 32], SocketAddr)>> = Mutex::new(None);
+
+fn last_peer_address(public_key: &[u8; 32]) -> Option<SocketAddr> {
+    let last = *LAST_PEER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    last.and_then(|(key, address)| (key == *public_key).then_some(address))
+}
+
+fn remember_peer_address(public_key: [u8; 32], address: SocketAddr) {
+    *LAST_PEER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((public_key, address));
+}
+
 pub(crate) struct WireGuardOptions {
     pub private_key: StaticSecret,
     pub peer_public_key: PublicKey,
@@ -30,6 +52,7 @@ pub(crate) async fn run(
     tx_from_wireguard: Sender<BytesMut>,
     mut rx_to_wireguard: Receiver<BytesMut>,
 ) -> anyhow::Result<()> {
+    let peer_public_key = options.peer_public_key.to_bytes();
     let mut tunnel = Tunn::new(
         options.private_key,
         options.peer_public_key,
@@ -43,12 +66,21 @@ pub(crate) async fn run(
     // Deliberately do not call Network.bindSocket/android_setsocknetwork here.
     // This listener must remain reachable from the phone's Wi-Fi/LAN address.
     let listener = UdpSocket::from_std(options.listener)?;
-    let mut current_peer: Option<SocketAddr> = None;
+    let mut current_peer = last_peer_address(&peer_public_key);
     let mut timer = tokio::time::interval(Duration::from_secs(1));
     let mut network_buffer = vec![0_u8; 65_535];
     let mut tunnel_scratch = vec![0_u8; 65_535];
     let mut outgoing_packet = BytesMut::with_capacity(TEAR_OFF_ALLOCATION_SIZE);
     let mut previous_handshake_age: Option<Duration> = None;
+
+    if let Some(peer) = current_peer {
+        if let TunnResult::WriteToNetwork(packet) =
+            tunnel.format_handshake_initiation(&mut tunnel_scratch, false)
+        {
+            // BoringTun repeats the handshake when this one gets lost.
+            let _ = listener.send_to(packet, peer).await;
+        }
+    }
 
     loop {
         let mut received_from = None;
@@ -56,6 +88,11 @@ pub(crate) async fn run(
             _ = timer.tick() => tunnel.update_timers(&mut tunnel_scratch),
             received = listener.recv_from(&mut network_buffer) => {
                 let (length, source) = received?;
+                if length == 0 {
+                    // BoringTun reads an empty datagram as "anything else to
+                    // send?" and reports success without authenticating it.
+                    continue;
+                }
                 received_from = Some(source);
                 tunnel.decapsulate(None, &network_buffer[..length], &mut tunnel_scratch)
             }
@@ -66,10 +103,11 @@ pub(crate) async fn run(
         };
 
         if let Some(source) = received_from {
-            if !matches!(result, TunnResult::Err(_)) {
+            if current_peer != Some(source) && !matches!(result, TunnResult::Err(_)) {
                 // Endpoint roaming is accepted only after BoringTun has
                 // authenticated the datagram.
                 current_peer = Some(source);
+                remember_peer_address(peer_public_key, source);
             }
         }
 

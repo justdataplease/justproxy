@@ -184,13 +184,15 @@ final class Socks5ProxyHandler {
                 address = new byte[] {0, 0, 0, 0};
             }
         }
-        output.write(VERSION);
-        output.write(reply);
-        output.write(0x00);
-        output.write(type);
-        output.write(address);
-        output.write((boundPort >>> 8) & 0xff);
-        output.write(boundPort & 0xff);
+        // One write: some clients expect the whole reply from their first read.
+        byte[] message = new byte[address.length + 6];
+        message[0] = VERSION;
+        message[1] = (byte) reply;
+        message[3] = (byte) type;
+        System.arraycopy(address, 0, message, 4, address.length);
+        message[message.length - 2] = (byte) (boundPort >>> 8);
+        message[message.length - 1] = (byte) boundPort;
+        output.write(message);
         output.flush();
     }
 

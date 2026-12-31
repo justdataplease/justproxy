@@ -167,6 +167,103 @@ public class ProxyServerTest {
     }
 
     @Test
+    public void absoluteFormHttpKeepsCharactersThatBrowsersDoNotEscape() throws Exception {
+        String[][] targets = {
+                {"/css?family=Open+Sans|Roboto", "/css?family=Open+Sans|Roboto"},
+                {"/a[1].jpg?q={x}^100%#part", "/a[1].jpg?q={x}^100%"},
+                {"?q=1", "/?q=1"},
+                {"", "/"},
+        };
+        for (String[] target : targets) {
+            try (OneShotHttpServer origin = new OneShotHttpServer();
+                    ProxyServer proxy = new ProxyServer(
+                            baseConfig().allowPrivateDestinations(true).build())) {
+                proxy.start();
+                try (Socket client = connectTo(proxy)) {
+                    writeAscii(client, "GET HTTP://127.0.0.1:" + origin.getPort() + target[0]
+                            + " HTTP/1.1\r\n" + authorizationHeader() + "\r\n");
+                    assertTrue(new String(readUntilEof(client.getInputStream()),
+                            StandardCharsets.ISO_8859_1).endsWith("hello"));
+                }
+                assertTrue(origin.getRequestHead(), origin.getRequestHead()
+                        .startsWith("GET " + target[1] + " HTTP/1.1\r\n"));
+            }
+        }
+    }
+
+    @Test
+    public void secondHttpRequestOnOneConnectionNeverReachesTheFirstOrigin() throws Exception {
+        try (ServerSocket origin = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+                ProxyServer proxy = new ProxyServer(
+                        baseConfig().allowPrivateDestinations(true).build())) {
+            proxy.start();
+            try (Socket client = connectTo(proxy)) {
+                writeAscii(client, "POST http://127.0.0.1:" + origin.getLocalPort()
+                        + "/one HTTP/1.1\r\n" + authorizationHeader()
+                        + "Content-Length: 4\r\n\r\nbo");
+                try (Socket upstream = origin.accept()) {
+                    upstream.setSoTimeout(300);
+                    readHttpHead(upstream.getInputStream());
+                    writeAscii(client, "dy");
+                    assertArrayEquals("body".getBytes(StandardCharsets.US_ASCII),
+                            readFully(upstream.getInputStream(), 4));
+                    try {
+                        // The origin must not see an early end of the request either.
+                        upstream.getInputStream().read();
+                        throw new AssertionError("the request ended before the answer");
+                    } catch (java.net.SocketTimeoutException stillOpen) {
+                        // Expected.
+                    }
+                    // This origin ignores "Connection: close".
+                    writeAscii(upstream, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx");
+                    assertTrue(readHttpHead(client.getInputStream()).contains(" 200 "));
+                    assertEquals('x', client.getInputStream().read());
+
+                    writeAscii(client, "GET http://other.example/two HTTP/1.1\r\n"
+                            + authorizationHeader() + "\r\n");
+                    assertEnded(client);
+                    upstream.setSoTimeout(3_000);
+                    assertEnded(upstream);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void stopDoesNotWaitForAConnectionThatIsStillBeingMade() throws Exception {
+        java.util.concurrent.CountDownLatch connecting =
+                new java.util.concurrent.CountDownLatch(1);
+        ProxyServerConfig config = baseConfig().allowPrivateDestinations(true)
+                .outboundConnector(new OutboundConnector() {
+                    @Override
+                    public InetAddress[] resolve(String host) {
+                        return new InetAddress[] {InetAddress.getLoopbackAddress()};
+                    }
+
+                    @Override
+                    public Socket connect(InetAddress address, int port, int timeoutMillis)
+                            throws IOException {
+                        connecting.countDown();
+                        long end = System.nanoTime() + 4_000_000_000L;
+                        while (System.nanoTime() < end) {
+                            java.util.concurrent.locks.LockSupport.parkNanos(10_000_000L);
+                        }
+                        throw new IOException("no answer");
+                    }
+                }).build();
+        ProxyServer proxy = new ProxyServer(config);
+        proxy.start();
+        try (Socket client = connectTo(proxy)) {
+            writeAscii(client, "CONNECT slow.test:443 HTTP/1.1\r\n"
+                    + authorizationHeader() + "\r\n");
+            assertTrue(connecting.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            long started = System.nanoTime();
+            proxy.stop();
+            assertTrue(System.nanoTime() - started < 2_000_000_000L);
+        }
+    }
+
+    @Test
     public void socks5UsernamePasswordConnectRelaysAndCountsBytes() throws Exception {
         RecordingListener listener = new RecordingListener();
         try (EchoServer target = new EchoServer()) {
@@ -477,6 +574,14 @@ public class ProxyServerTest {
             result.write(buffer, 0, read);
         }
         return result.toByteArray();
+    }
+
+    private static void assertEnded(Socket socket) throws IOException {
+        try {
+            assertEquals(-1, socket.getInputStream().read());
+        } catch (java.net.SocketException reset) {
+            // The other side closed with unread data; that ends the connection as well.
+        }
     }
 
     private static String repeat(char value, int count) {

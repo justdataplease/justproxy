@@ -13,6 +13,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PersistableBundle;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
@@ -20,10 +21,14 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.justproxy.app.analytics.AnalyticsStore;
+import com.justproxy.app.analytics.AnalyticsSummary;
 import com.justproxy.app.wireguard.WireGuardPeersActivity;
 import com.justproxy.app.shizuku.MobileDataCommandResult;
 import com.justproxy.app.shizuku.ShizukuMobileDataController;
 
+import java.text.DateFormat;
+import java.util.Date;
 import java.util.List;
 
 public final class MainActivity extends Activity {
@@ -31,6 +36,9 @@ public final class MainActivity extends Activity {
     private final Runnable refreshTask = new Runnable() {
         @Override public void run() {
             renderStatus(ProxyService.getStatus());
+            // The hotspot or Wi-Fi can change while this screen is open.
+            renderEndpoints();
+            renderWireGuardEndpoint();
             ticker.postDelayed(this, 1_000);
         }
     };
@@ -52,6 +60,7 @@ public final class MainActivity extends Activity {
     private TextView wireGuardEndpointText;
     private TextView wireGuardTrafficText;
     private TextView shizukuStatusText;
+    private TextView settingsLockedText;
     private Button startStopButton;
     private Button rotateButton;
     private Button refreshIpButton;
@@ -74,6 +83,9 @@ public final class MainActivity extends Activity {
     private EditText shizukuDataOffInput;
     private ShizukuMobileDataController mobileDataController;
     private ShizukuMobileDataController.Availability mobileDataAvailability;
+    /** Stored totals for the time before the service has run in this process. */
+    private AnalyticsSummary idleSummary;
+    private boolean shownActive;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -111,6 +123,7 @@ public final class MainActivity extends Activity {
         wireGuardEndpointText = findViewById(R.id.wireGuardEndpointText);
         wireGuardTrafficText = findViewById(R.id.wireGuardTrafficText);
         shizukuStatusText = findViewById(R.id.shizukuStatusText);
+        settingsLockedText = findViewById(R.id.settingsLockedText);
         startStopButton = findViewById(R.id.startStopButton);
         rotateButton = findViewById(R.id.rotateButton);
         refreshIpButton = findViewById(R.id.refreshIpButton);
@@ -157,7 +170,8 @@ public final class MainActivity extends Activity {
 
     private void installActions() {
         startStopButton.setOnClickListener(view -> {
-            if (ProxyService.getStatus().isActive()) {
+            // Do what the button says, even if the service has changed since it was drawn.
+            if (shownActive) {
                 sendCommand(ProxyService.ACTION_STOP, false);
             } else if (!settings.hasAcceptedSafetyNotice()) {
                 showSafetyNotice(() -> startProxy());
@@ -297,6 +311,8 @@ public final class MainActivity extends Activity {
         } else {
             startService(intent);
         }
+        ticker.removeCallbacks(refreshTask);
+        ticker.postDelayed(refreshTask, 250);
     }
 
     private void renderCredentials() {
@@ -308,8 +324,9 @@ public final class MainActivity extends Activity {
     private void renderEndpoints() {
         int port = parseOrDefault(portInput, settings.getPort());
         if (!legacyProxyEnabledSwitch.isChecked()) {
-            endpointText.setText("Legacy proxy disabled");
-            controlEndpointText.setText("Python control API still uses port " + (port + 1));
+            setIfChanged(endpointText, "Legacy proxy disabled");
+            setIfChanged(controlEndpointText,
+                    "Python control API still uses port " + (port + 1));
             return;
         }
         StringBuilder endpoints = new StringBuilder("USB: 127.0.0.1:").append(port);
@@ -325,21 +342,21 @@ public final class MainActivity extends Activity {
                 }
             }
         }
-        endpointText.setText(endpoints);
-        controlEndpointText.setText("Control API uses port " + (port + 1)
+        setIfChanged(endpointText, endpoints);
+        setIfChanged(controlEndpointText, "Control API uses port " + (port + 1)
                 + " with the password as its Bearer token");
     }
 
     private void renderWireGuardEndpoint() {
         int port = parseOrDefault(wireGuardPortInput, settings.getWireGuardPort());
         if (!wireGuardEnabledSwitch.isChecked()) {
-            wireGuardEndpointText.setText("Gateway disabled");
+            setIfChanged(wireGuardEndpointText, "Gateway disabled");
             return;
         }
         List<NetworkAddresses.LocalAddress> addresses =
                 NetworkAddresses.localIpv4Addresses();
         if (addresses.isEmpty()) {
-            wireGuardEndpointText.setText(
+            setIfChanged(wireGuardEndpointText,
                     "Connect the phone to the PC's LAN or enable the phone hotspot");
             return;
         }
@@ -349,10 +366,35 @@ public final class MainActivity extends Activity {
             text.append(address.getLabel()).append(": ")
                     .append(address.getAddress()).append(':').append(port).append("/udp");
         }
-        wireGuardEndpointText.setText(text);
+        setIfChanged(wireGuardEndpointText, text);
+    }
+
+    /** Setting the same text again would clear what the user has selected in it. */
+    private static void setIfChanged(TextView view, CharSequence value) {
+        if (!value.toString().contentEquals(view.getText())) view.setText(value);
+    }
+
+    private void loadIdleSummary() {
+        if (ProxyService.getStatus().isActive()) return;
+        new Thread(() -> {
+            AnalyticsStore store = new AnalyticsStore(this);
+            try {
+                AnalyticsSummary summary = store.getSummary();
+                runOnUiThread(() -> {
+                    idleSummary = summary;
+                    renderStatus(ProxyService.getStatus());
+                });
+            } catch (RuntimeException ignored) {
+                // The service reads the same totals when it starts.
+            } finally {
+                store.close();
+            }
+        }, "justproxy-idle-summary").start();
     }
 
     private void renderStatus(ProxyStatus status) {
+        shownActive = status.isActive();
+        if (shownActive) idleSummary = null;
         statusChip.setText(status.state.name());
         boolean running = status.state == ProxyStatus.State.RUNNING;
         statusChip.setBackgroundResource(running
@@ -364,22 +406,44 @@ public final class MainActivity extends Activity {
                 ? R.color.danger : R.color.teal_dark));
         rotateButton.setEnabled(running);
         refreshIpButton.setEnabled(status.isActive());
-        publicIpText.setText(status.publicIp);
+        String publicIp = status.publicIp;
+        long todayUp = status.todayUploadedBytes;
+        long todayDown = status.todayDownloadedBytes;
+        long lifetimeUp = status.lifetimeUploadedBytes;
+        long lifetimeDown = status.lifetimeDownloadedBytes;
+        long sessions = status.lifetimeSessions;
+        long ipChanges = status.ipChangeCount;
+        if (idleSummary != null) {
+            publicIp = idleSummary.getCurrentPublicIp();
+            todayUp = idleSummary.getTodayUploadedBytes();
+            todayDown = idleSummary.getTodayDownloadedBytes();
+            lifetimeUp = idleSummary.getLifetimeUploadedBytes();
+            lifetimeDown = idleSummary.getLifetimeDownloadedBytes();
+            sessions = idleSummary.getLifetimeSessionCount();
+            ipChanges = idleSummary.getPublicIpChangeCount();
+        }
+        setIfChanged(publicIpText, publicIp == null ? "-" : publicIp);
         runTrafficText.setText(ByteFormatter.formatTotal(
                 status.runUploadedBytes, status.runDownloadedBytes));
-        todayTrafficText.setText(ByteFormatter.formatTotal(
-                status.todayUploadedBytes, status.todayDownloadedBytes));
-        lifetimeTrafficText.setText(ByteFormatter.formatTotal(
-                status.lifetimeUploadedBytes, status.lifetimeDownloadedBytes));
+        todayTrafficText.setText(ByteFormatter.formatTotal(todayUp, todayDown));
+        lifetimeTrafficText.setText(ByteFormatter.formatTotal(lifetimeUp, lifetimeDown));
         activeConnectionsText.setText(status.activeConnections + " active");
-        wireGuardStatusText.setText(status.wireGuard.message);
+        wireGuardStatusText.setText(shownActive ? status.wireGuard.message
+                : wireGuardEnabledSwitch.isChecked()
+                ? "On. Starts with JustProxy once a computer profile exists." : "Off");
         wireGuardTrafficText.setText(status.wireGuard.activeFlows + " active flows  |  "
                 + ByteFormatter.formatTotal(status.wireGuard.uploadedBytes,
-                status.wireGuard.downloadedBytes) + " this run");
-        analyticsDetailText.setText("Up " + ByteFormatter.format(status.lifetimeUploadedBytes)
-                + "  |  Down " + ByteFormatter.format(status.lifetimeDownloadedBytes)
-                + "  |  " + status.lifetimeSessions + " sessions"
-                + "  |  " + status.ipChangeCount + " IP changes");
+                status.wireGuard.downloadedBytes) + " this run"
+                + (!status.wireGuard.isRunning() ? ""
+                : status.wireGuard.lastHandshakeMillis == 0
+                ? "\nNo computer has connected yet"
+                : "\nLatest handshake " + DateFormat.getDateTimeInstance(
+                        DateFormat.SHORT, DateFormat.MEDIUM)
+                        .format(new Date(status.wireGuard.lastHandshakeMillis))));
+        analyticsDetailText.setText("Up " + ByteFormatter.format(lifetimeUp)
+                + "  |  Down " + ByteFormatter.format(lifetimeDown)
+                + "  |  " + sessions + " sessions"
+                + "  |  " + ipChanges + (ipChanges == 1 ? " IP change" : " IP changes"));
         renderShizukuStatus(status);
         setConfigurationEnabled(!status.isActive());
     }
@@ -412,7 +476,9 @@ public final class MainActivity extends Activity {
                         && settings.isCellularOnly()
                         && ready && idle && !recoveryRequired);
 
-        if (recoveryRequired) {
+        if (status.ipRotation.state == IpRotationStatus.State.TURNING_AIRPLANE_ON) {
+            shizukuSetupButton.setText("Rotating IP");
+        } else if (recoveryRequired) {
             shizukuSetupButton.setText(status.isActive()
                     && status.ipRotation.state != IpRotationStatus.State.ERROR
                     ? "Recovery in progress" : "Retry recovery");
@@ -427,10 +493,12 @@ public final class MainActivity extends Activity {
         } else {
             shizukuSetupButton.setText("Set up Shizuku");
         }
-        shizukuSetupButton.setEnabled(true);
+        shizukuSetupButton.setEnabled(!status.isActive()
+                || status.ipRotation.state != IpRotationStatus.State.TURNING_AIRPLANE_ON);
     }
 
     private void setConfigurationEnabled(boolean enabled) {
+        settingsLockedText.setVisibility(enabled ? View.GONE : View.VISIBLE);
         lanAccessSwitch.setEnabled(enabled);
         cellularOnlySwitch.setEnabled(enabled);
         privateDestinationsSwitch.setEnabled(enabled);
@@ -481,7 +549,7 @@ public final class MainActivity extends Activity {
             } else {
                 new AlertDialog.Builder(this)
                         .setTitle("Allow JustProxy in Shizuku")
-                        .setMessage("JustProxy uses Shizuku only for the fixed airplane-mode commands needed by Rotate IP, plus a mobile-data restore command if a rotation from an older version was interrupted. It cannot run arbitrary commands. You can leave automatic rotation disabled and keep using WireGuard normally.")
+                        .setMessage("JustProxy uses Shizuku only for the fixed airplane-mode commands needed by Rotate IP, plus a mobile-data restore command if a rotation from an older version was interrupted. It cannot run arbitrary commands. You can leave automatic rotation disabled and keep using WireGuard normally.\n\nIf Shizuku no longer asks, open Shizuku, Authorized applications, and allow JustProxy there.")
                         .setNegativeButton("Cancel", null)
                         .setNeutralButton("Setup guide", (dialog, which) ->
                                 startActivity(new Intent(Intent.ACTION_VIEW,
@@ -615,17 +683,24 @@ public final class MainActivity extends Activity {
 
     private void copySetupForHost(AppSettings.Credentials credentials, int port,
                                   String host, String connectionLabel) {
+        boolean proxyEnabled = settings.isLegacyProxyEnabled();
+        String login = credentials.username + ":" + credentials.password
+                + "@" + host + ":" + port;
         String text = "JustProxy\n"
-                + "HTTP proxy: http://" + credentials.username + ":" + credentials.password
-                + "@" + host + ":" + port + "\n"
-                + "SOCKS5 proxy: socks5h://" + credentials.username + ":" + credentials.password
-                + "@" + host + ":" + port + "\n"
+                + (proxyEnabled ? "HTTP proxy: http://" + login + "\n"
+                        + "SOCKS5 proxy: socks5h://" + login + "\n" : "")
                 + "Control API: http://" + host + ":" + (port + 1) + "\n"
                 + "API token: " + credentials.password + "\n"
-                + "USB setup: adb forward tcp:" + port + " tcp:" + port
-                + " && adb forward tcp:" + (port + 1) + " tcp:" + (port + 1);
+                + "USB setup: "
+                + (proxyEnabled ? "adb forward tcp:" + port + " tcp:" + port + " && " : "")
+                + "adb forward tcp:" + (port + 1) + " tcp:" + (port + 1);
         ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-        clipboard.setPrimaryClip(ClipData.newPlainText("JustProxy setup", text));
+        ClipData clip = ClipData.newPlainText("JustProxy setup", text);
+        // Keeps the password out of Android's clipboard preview.
+        PersistableBundle extras = new PersistableBundle();
+        extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
+        clip.getDescription().setExtras(extras);
+        clipboard.setPrimaryClip(clip);
         Toast.makeText(this, connectionLabel + " connection setup copied",
                 Toast.LENGTH_SHORT).show();
     }
@@ -679,11 +754,19 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        loadIdleSummary();
         ticker.post(refreshTask);
     }
 
     @Override protected void onPause() {
         ticker.removeCallbacks(refreshTask);
+        if (!ProxyService.getStatus().isActive()) {
+            try {
+                saveSettings();
+            } catch (IllegalArgumentException ignored) {
+                // Start reports the invalid value.
+            }
+        }
         super.onPause();
     }
 

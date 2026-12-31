@@ -82,22 +82,31 @@ jobs:
           path: python-release/*
 
   publish:
+    # The jobs above prove that the tagged source builds. What people download are
+    # the files in dist/: every runner has its own debug key, and Android accepts
+    # an update only when the key stays the same.
     needs: [android, python]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v7
-        with:
-          path: release-assets
-          merge-multiple: true
-      - name: Write checksums
-        working-directory: release-assets
-        run: sha256sum * > SHA256SUMS.txt
+      - uses: actions/checkout@v7
+      - name: Collect the checked distribution files
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          python_version="${version/-beta./b}"
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          mkdir release-assets
+          cp "dist/android/JustProxy-android-${version}-debug.apk" \
+            "dist/python/justproxy_client-${python_version}-py3-none-any.whl" \
+            "dist/python/justproxy_client-${python_version}.tar.gz" release-assets/
+          cd release-assets && sha256sum * > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
-          name: JustProxy ${{ github.ref_name }}
-          prerelease: true
-          generate_release_notes: true
+          name: JustProxy ${{ github.ref_name }} (development beta)
+          body_path: dist/RELEASE-NOTES.md
+          prerelease: false
+          make_latest: true
           files: release-assets/*

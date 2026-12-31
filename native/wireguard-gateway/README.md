@@ -63,6 +63,8 @@ NDK r28 is required so the shared objects are 16 KiB page-aligned by default. An
 - TCP and UDP over inner IPv4/IPv6; no general ICMP forwarding.
 - The peer may use only its configured inner IPv4/IPv6 source addresses.
 - Private, loopback, link-local, multicast, documentation/test, and other non-public destinations are rejected; SMTP port 25 is rejected.
+- UDP datagrams that do not fit one packet of the configured MTU are not forwarded; fragments are not reassembled.
+- After `nativeStart` with the same peer key, the gateway contacts the peer at its last known address, and answers packets of connections it does not know with a TCP reset. A restart is therefore short for the computer.
 - DNS should initially use literal public resolvers in the client profile so it traverses the ordinary network-bound UDP path. This crate does not use the host resolver.
 - Flow counts and successful TCP/UDP payload-byte counters are local analytics, not carrier billing records.
 

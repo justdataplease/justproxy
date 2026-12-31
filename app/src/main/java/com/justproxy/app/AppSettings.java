@@ -134,11 +134,11 @@ public final class AppSettings {
     }
 
     public int getMaxConnections() {
-        return bounded(preferences.getInt("max_connections", 8), 1, 64, 8);
+        return bounded(preferences.getInt("max_connections", 64), 1, 64, 64);
     }
 
     public void setMaxConnections(int value) {
-        preferences.edit().putInt("max_connections", bounded(value, 1, 64, 8)).apply();
+        preferences.edit().putInt("max_connections", bounded(value, 1, 64, 64)).apply();
     }
 
     /** Per-service-run cap in MiB. Zero disables the cap. */
@@ -191,10 +191,13 @@ public final class AppSettings {
         byte[] userBytes = new byte[4];
         byte[] passwordBytes = new byte[18];
         random.nextBytes(userBytes);
-        random.nextBytes(passwordBytes);
         String username = "jp_" + toHex(userBytes).toLowerCase(Locale.ROOT);
-        String password = Base64.encodeToString(passwordBytes,
-                Base64.NO_WRAP | Base64.NO_PADDING | Base64.URL_SAFE);
+        String password;
+        do {
+            random.nextBytes(passwordBytes);
+            password = Base64.encodeToString(passwordBytes,
+                    Base64.NO_WRAP | Base64.NO_PADDING | Base64.URL_SAFE);
+        } while (password.startsWith("-")); // Command lines read that as an option.
         Credentials credentials = new Credentials(username, password);
         storeCredentials(credentials);
         return credentials;
@@ -202,17 +205,30 @@ public final class AppSettings {
 
     private void storeCredentials(Credentials credentials) {
         try {
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey());
-            byte[] encrypted = cipher.doFinal((credentials.username + "\n" + credentials.password)
-                    .getBytes(StandardCharsets.UTF_8));
-            secrets.edit()
-                    .putString("credentials", Base64.encodeToString(encrypted, Base64.NO_WRAP))
-                    .putString("credentials_iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
-                    .apply();
-        } catch (Exception exception) {
-            throw new IllegalStateException("Unable to protect proxy credentials", exception);
+            encryptCredentials(credentials);
+        } catch (Exception unusableKey) {
+            // Without a new key, a broken one would stop the app at every launch.
+            try {
+                KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+                store.load(null);
+                store.deleteEntry(KEY_ALIAS);
+                encryptCredentials(credentials);
+            } catch (Exception exception) {
+                throw new IllegalStateException(
+                        "Unable to protect proxy credentials", exception);
+            }
         }
+    }
+
+    private void encryptCredentials(Credentials credentials) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey());
+        byte[] encrypted = cipher.doFinal((credentials.username + "\n" + credentials.password)
+                .getBytes(StandardCharsets.UTF_8));
+        secrets.edit()
+                .putString("credentials", Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                .putString("credentials_iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
+                .apply();
     }
 
     private SecretKey getOrCreateKey() throws Exception {

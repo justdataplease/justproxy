@@ -3,14 +3,18 @@ package com.justproxy.app.wireguard;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.view.Gravity;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
@@ -34,6 +38,11 @@ import java.util.Optional;
 /** One-peer beta UI for creating and securely exporting a standard WireGuard profile. */
 public final class WireGuardPeersActivity extends Activity {
     private static final int REQUEST_EXPORT_PROFILE = 8201;
+    private static final String STATE_EXPORT_ADDRESS = "export_address";
+    /** The strictest rule of the official clients; they use the file name as the tunnel name. */
+    private static final String CLIENT_NAME_PATTERN = "[A-Za-z0-9_.-]{1,15}";
+    private static final String CLIENT_NAME_RULE =
+            "1 to 15 letters, digits, '.', '-' or '_', without spaces";
 
     private final List<NetworkAddresses.LocalAddress> endpointAddresses = new ArrayList<>();
     private WireGuardPeerStore peerStore;
@@ -46,7 +55,7 @@ public final class WireGuardPeersActivity extends Activity {
     private Button createButton;
     private Button exportButton;
     private Button revokeButton;
-    private String pendingExportConfig;
+    private String pendingExportAddress;
     private boolean storageError;
 
     @Override
@@ -54,7 +63,15 @@ public final class WireGuardPeersActivity extends Activity {
         super.onCreate(savedInstanceState);
         peerStore = new WireGuardPeerStore(this);
         settings = new AppSettings(this);
-        setContentView(buildContent());
+        // Android 15 draws apps behind the system bars. The frame keeps the content clear of them.
+        FrameLayout frame = new FrameLayout(this);
+        frame.setFitsSystemWindows(true);
+        frame.setBackgroundColor(getColor(R.color.navy));
+        frame.addView(buildContent());
+        setContentView(frame);
+        if (savedInstanceState != null) {
+            pendingExportAddress = savedInstanceState.getString(STATE_EXPORT_ADDRESS);
+        }
         refreshEndpoints();
         refreshRecord();
     }
@@ -69,10 +86,9 @@ public final class WireGuardPeersActivity extends Activity {
 
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        Button back = new Button(this);
-        back.setText("Back");
+        Button back = button("Back");
         back.setOnClickListener(view -> finish());
-        top.addView(back, new LinearLayout.LayoutParams(dp(88), dp(48)));
+        top.addView(back);
         TextView title = title("WireGuard PC profile");
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
@@ -93,24 +109,29 @@ public final class WireGuardPeersActivity extends Activity {
 
         LinearLayout profileCard = card();
         profileCard.addView(title("Profile"), matchWrap());
-        profileCard.addView(caption("PC profile name"), labelParams());
+        TextView nameLabel = caption("PC profile name");
+        nameLabel.setLabelFor(R.id.peerNameInput);
+        profileCard.addView(nameLabel, labelParams());
         peerNameInput = new EditText(this);
+        peerNameInput.setId(R.id.peerNameInput);
         peerNameInput.setSingleLine(true);
         peerNameInput.setInputType(InputType.TYPE_CLASS_TEXT
-                | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         peerNameInput.setText("JustProxy-PC");
         profileCard.addView(peerNameInput, matchWrap());
 
-        profileCard.addView(caption("Phone endpoint on this LAN / hotspot"), labelParams());
+        TextView endpointLabel = caption("Phone endpoint on this LAN / hotspot");
+        endpointLabel.setLabelFor(R.id.endpointSpinner);
+        profileCard.addView(endpointLabel, labelParams());
         endpointSpinner = new Spinner(this);
+        endpointSpinner.setId(R.id.endpointSpinner);
         endpointAdapter = new ArrayAdapter<>(
                 this, android.R.layout.simple_spinner_item, new ArrayList<>());
         endpointAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         endpointSpinner.setAdapter(endpointAdapter);
         profileCard.addView(endpointSpinner, matchWrap());
 
-        Button refreshAddresses = new Button(this);
-        refreshAddresses.setText("Refresh LAN addresses");
+        Button refreshAddresses = button("Refresh LAN addresses");
         refreshAddresses.setOnClickListener(view -> refreshEndpoints());
         profileCard.addView(refreshAddresses, matchWrap());
 
@@ -124,13 +145,11 @@ public final class WireGuardPeersActivity extends Activity {
         root.addView(profileCard, cardParams());
 
         LinearLayout actionsCard = card();
-        createButton = new Button(this);
-        createButton.setText("Create profile");
+        createButton = button("Create profile");
         createButton.setOnClickListener(view -> createOrRegenerate());
         actionsCard.addView(createButton, matchWrap());
 
-        exportButton = new Button(this);
-        exportButton.setText("Export .conf");
+        exportButton = button("Export .conf");
         exportButton.setOnClickListener(view -> confirmExport());
         actionsCard.addView(exportButton, topMarginParams());
 
@@ -141,8 +160,7 @@ public final class WireGuardPeersActivity extends Activity {
         secretWarning.setPadding(0, dp(9), 0, dp(4));
         actionsCard.addView(secretWarning, matchWrap());
 
-        revokeButton = new Button(this);
-        revokeButton.setText("Revoke peer");
+        revokeButton = button("Revoke peer");
         revokeButton.setTextColor(getColor(R.color.danger));
         revokeButton.setOnClickListener(view -> confirmRevoke());
         actionsCard.addView(revokeButton, topMarginParams());
@@ -202,6 +220,11 @@ public final class WireGuardPeersActivity extends Activity {
             name = WireGuardProfileName.of(peerNameInput.getText().toString().trim());
         } catch (IllegalArgumentException exception) {
             showError("Invalid profile name", exception.getMessage());
+            return;
+        }
+        if (!name.getValue().matches(CLIENT_NAME_PATTERN)) {
+            showError("Invalid profile name",
+                    "Use " + CLIENT_NAME_RULE + ". WireGuard rejects other names.");
             return;
         }
         if (currentRecord == null) {
@@ -268,17 +291,25 @@ public final class WireGuardPeersActivity extends Activity {
                 .setMessage("This .conf file contains the PC private key. Anyone with the file "
                         + "can impersonate this peer. Save it only to a trusted location.")
                 .setNegativeButton("Cancel", null)
-                .setPositiveButton("Choose location", (dialog, which) -> launchExport(profile))
+                .setPositiveButton("Choose location", (dialog, which) -> launchExport(profile, address))
                 .show();
     }
 
-    private void launchExport(WireGuardProfile profile) {
-        pendingExportConfig = profile.renderConfig();
+    private void launchExport(WireGuardProfile profile, String address) {
+        pendingExportAddress = address;
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("text/plain")
+                // With text/plain Android saves "name.conf.txt", which WireGuard does not import.
+                .setType("application/octet-stream")
                 .putExtra(Intent.EXTRA_TITLE, profile.getFileName());
         startActivityForResult(intent, REQUEST_EXPORT_PROFILE);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        // The file picker outlives a rotation of this screen. The keys stay out of the state.
+        state.putString(STATE_EXPORT_ADDRESS, pendingExportAddress);
     }
 
     @Override
@@ -287,25 +318,56 @@ public final class WireGuardPeersActivity extends Activity {
         if (requestCode != REQUEST_EXPORT_PROFILE) {
             return;
         }
-        String config = pendingExportConfig;
-        pendingExportConfig = null;
+        String address = pendingExportAddress;
+        pendingExportAddress = null;
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
-        if (config == null) {
+        Uri destination = data.getData();
+        if (address == null || currentRecord == null) {
+            deleteUnusableExport(destination);
             showError("Export expired", "Please choose Export .conf again.");
             return;
         }
-        Uri destination = data.getData();
+        String config = WireGuardPeerProfileFactory.createClientProfile(currentRecord,
+                WireGuardEndpoint.of(address, settings.getWireGuardPort())).renderConfig();
         try (OutputStream output = getContentResolver().openOutputStream(destination, "wt")) {
             if (output == null) {
                 throw new IOException("Document provider did not open the destination");
             }
             output.write(config.getBytes(StandardCharsets.UTF_8));
             output.flush();
-            Toast.makeText(this, "WireGuard profile exported", Toast.LENGTH_LONG).show();
         } catch (IOException | SecurityException exception) {
+            deleteUnusableExport(destination);
             showError("Export failed", safeMessage(exception));
+            return;
+        }
+        String savedName = displayName(destination);
+        if (savedName == null || savedName.matches(CLIENT_NAME_PATTERN + "\\.conf")) {
+            Toast.makeText(this, "WireGuard profile exported", Toast.LENGTH_LONG).show();
+        } else {
+            // Android adds " (1)" when the folder already has a file with this name.
+            showError("Rename the file before importing it",
+                    "It was saved as \"" + savedName + "\". WireGuard needs a name like "
+                            + "JustProxy-PC.conf: " + CLIENT_NAME_RULE + ".");
+        }
+    }
+
+    private String displayName(Uri document) {
+        try (Cursor cursor = getContentResolver().query(document,
+                new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            return cursor != null && cursor.moveToFirst() ? cursor.getString(0) : null;
+        } catch (RuntimeException exception) {
+            return null;
+        }
+    }
+
+    /** The picker creates the file before the app can write to it. */
+    private void deleteUnusableExport(Uri document) {
+        try {
+            DocumentsContract.deleteDocument(getContentResolver(), document);
+        } catch (IOException | RuntimeException ignored) {
+            // The provider may not support it. The error message says what to do.
         }
     }
 
@@ -328,7 +390,7 @@ public final class WireGuardPeersActivity extends Activity {
             peerStore.revoke();
             currentRecord = null;
             storageError = false;
-            pendingExportConfig = null;
+            pendingExportAddress = null;
             reloadRunningGateway();
             Toast.makeText(this, "WireGuard peer revoked", Toast.LENGTH_SHORT).show();
             refreshRecord();
@@ -371,6 +433,12 @@ public final class WireGuardPeersActivity extends Activity {
         }
         startService(new Intent(this, ProxyService.class)
                 .setAction(ProxyService.ACTION_RELOAD_WIREGUARD_PEER));
+    }
+
+    private Button button(String label) {
+        Button view = new Button(this, null, 0, R.style.JustProxy_Button);
+        view.setText(label);
+        return view;
     }
 
     private LinearLayout card() {
@@ -447,11 +515,5 @@ public final class WireGuardPeersActivity extends Activity {
         String message = throwable.getMessage();
         return message == null || message.trim().isEmpty()
                 ? throwable.getClass().getSimpleName() : message;
-    }
-
-    @Override
-    protected void onDestroy() {
-        pendingExportConfig = null;
-        super.onDestroy();
     }
 }

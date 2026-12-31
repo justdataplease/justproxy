@@ -1,13 +1,12 @@
 package com.justproxy.app.proxy;
 
 import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.Socket;
-import java.net.URI;
-import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -19,6 +18,7 @@ import java.util.Set;
 
 final class HttpProxyHandler {
     private static final String HEADER_END = "\r\n\r\n";
+    private static final String HTTP_SCHEME = "http://";
 
     private HttpProxyHandler() {}
 
@@ -100,20 +100,19 @@ final class HttpProxyHandler {
             OutputStream clientOutput,
             HttpRequest request)
             throws IOException {
-        URI uri;
+        HostPort destination;
+        String originForm;
+        InputStream requestBody;
         try {
-            uri = new URI(request.target);
-        } catch (URISyntaxException invalid) {
-            throw sendFailure(
-                    clientOutput,
-                    "400 Bad Request",
-                    SessionCloseReason.PROTOCOL_ERROR,
-                    "invalid absolute HTTP request target");
-        }
-        if (!uri.isAbsolute()
-                || !"http".equalsIgnoreCase(uri.getScheme())
-                || uri.getHost() == null
-                || uri.getRawUserInfo() != null) {
+            // java.net.URI is stricter than browsers: it rejects characters such as '|' that
+            // they send unescaped. Only the authority matters here; the rest is passed on.
+            String target = request.target;
+            int authorityEnd = endOfHttpAuthority(target);
+            destination = parseAuthority(
+                    target.substring(HTTP_SCHEME.length(), authorityEnd), 80);
+            originForm = originForm(target.substring(authorityEnd));
+            requestBody = requestBody(request, clientInput);
+        } catch (IllegalArgumentException invalid) {
             throw sendFailure(
                     clientOutput,
                     "400 Bad Request",
@@ -121,16 +120,11 @@ final class HttpProxyHandler {
                     "only absolute-form http URLs are supported");
         }
 
-        String host = uri.getHost();
-        int port = uri.getPort() < 0 ? 80 : uri.getPort();
+        String host = destination.host;
+        int port = destination.port;
         session.setTarget(host, port);
         Socket upstream = connectOrRespond(config, session, host, null, port, clientOutput);
 
-        String rawPath = uri.getRawPath();
-        String originForm = rawPath == null || rawPath.isEmpty() ? "/" : rawPath;
-        if (uri.getRawQuery() != null) {
-            originForm += "?" + uri.getRawQuery();
-        }
         byte[] forwardedHead = buildForwardedHead(request, originForm, host, port);
         OutputStream upstreamOutput = upstream.getOutputStream();
         upstreamOutput.write(forwardedHead);
@@ -139,10 +133,49 @@ final class HttpProxyHandler {
 
         ProxyIo.relayBidirectional(
                 session,
-                clientInput,
+                requestBody,
                 clientOutput,
                 upstream,
                 config.getIdleTimeoutMillis());
+    }
+
+    private static int endOfHttpAuthority(String target) {
+        if (!target.regionMatches(true, 0, HTTP_SCHEME, 0, HTTP_SCHEME.length())) {
+            throw new IllegalArgumentException("not an http URL");
+        }
+        int end = -1;
+        for (int i = HTTP_SCHEME.length(); i < target.length(); i++) {
+            char c = target.charAt(i);
+            if (c <= ' ' || c == 0x7f) {
+                throw new IllegalArgumentException("control character in URL");
+            }
+            if (end < 0 && (c == '/' || c == '?' || c == '#')) {
+                end = i;
+            }
+        }
+        return end < 0 ? target.length() : end;
+    }
+
+    private static String originForm(String pathAndQuery) {
+        int fragment = pathAndQuery.indexOf('#');
+        String result = fragment < 0 ? pathAndQuery : pathAndQuery.substring(0, fragment);
+        return result.startsWith("/") ? result : "/" + result;
+    }
+
+    /**
+     * Returns only the body of this request. A chunked body has no length to count, so there a
+     * following request is not held back.
+     */
+    private static InputStream requestBody(HttpRequest request, InputStream clientInput) {
+        if (request.firstHeader("Transfer-Encoding") != null) {
+            return clientInput;
+        }
+        String contentLength = request.firstHeader("Content-Length");
+        long length = contentLength == null ? 0L : Long.parseLong(contentLength);
+        if (length < 0L) {
+            throw new IllegalArgumentException("negative Content-Length");
+        }
+        return new SingleRequestInput(clientInput, length);
     }
 
     private static Socket connectOrRespond(
@@ -344,10 +377,7 @@ final class HttpProxyHandler {
             throw new IllegalArgumentException("empty host");
         }
         int port = defaultPort;
-        if (portText != null) {
-            if (portText.isEmpty()) {
-                throw new IllegalArgumentException("empty port");
-            }
+        if (portText != null && !portText.isEmpty()) {
             try {
                 port = Integer.parseInt(portText);
             } catch (NumberFormatException invalid) {
@@ -428,6 +458,37 @@ final class HttpProxyHandler {
         private HostPort(String host, int port) {
             this.host = host;
             this.port = port;
+        }
+    }
+
+    /**
+     * Ends the connection when the client sends another request on it. That request can be for a
+     * different site and carries the proxy password, so it must not reach the first one.
+     */
+    private static final class SingleRequestInput extends FilterInputStream {
+        private long remaining;
+
+        private SingleRequestInput(InputStream input, long length) {
+            super(input);
+            remaining = length;
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int count) throws IOException {
+            if (remaining > 0L) {
+                int read = in.read(buffer, offset, (int) Math.min(count, remaining));
+                remaining -= Math.max(read, 0);
+                return read;
+            }
+            int read = in.read(buffer, offset, 1);
+            if (read > 0 && (buffer[offset] == '\r' || buffer[offset] == '\n')) {
+                return 0; // Some clients end a body with an extra line break.
+            }
+            if (read > 0) {
+                throw new ProxyFailure(
+                        SessionCloseReason.COMPLETED, "one HTTP request per connection");
+            }
+            return read;
         }
     }
 

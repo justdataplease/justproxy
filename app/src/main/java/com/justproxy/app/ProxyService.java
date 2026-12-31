@@ -69,6 +69,7 @@ public final class ProxyService extends Service {
     private static final int NOTIFICATION_ID = 1001;
     private static final long ANALYTICS_REFRESH_INTERVAL_MILLIS = 5_000L;
     private static final int MAX_AUTOMATIC_WIREGUARD_RESTARTS = 3;
+    private static final int MAX_IP_CHECK_RETRIES = 2;
     private static final AtomicReference<ProxyStatus> STATUS =
             new AtomicReference<>(ProxyStatus.stopped());
 
@@ -121,6 +122,9 @@ public final class ProxyService extends Service {
             IpRotationStatus.Outcome.NEVER;
     private String ipRotationMessage = "Automatic IP rotation is disabled";
     private long ipCheckGeneration;
+    private int ipCheckRetries;
+    private Network lastDefaultNetwork;
+    private String legacyProxyFailure;
     private long cellularRequestGeneration;
     private long lastTrafficCheckpointAtMillis;
     private int notificationTick;
@@ -184,7 +188,7 @@ public final class ProxyService extends Service {
                 if (mobileDataController.isRecoveryRequired()
                         && !ipRotationInProgress) {
                     beginMobileDataRecovery("Checking connectivity recovery");
-                } else {
+                } else if (!ipRotationInProgress) {
                     updateIdleIpRotationStatus();
                     updateStatus();
                 }
@@ -313,6 +317,13 @@ public final class ProxyService extends Service {
                     execute(() -> {
                         if (!isCurrentCellularRequest(generation)) return;
                         if (!network.equals(cellularNetworkManager.getCellularNetwork())) return;
+                        if (!ipRotationInProgress
+                                && mobileDataController.isRecoveryRequired()) {
+                            // Airplane mode was turned off by hand. Finish the recovery first:
+                            // a Stop or Restart may be waiting for it.
+                            beginMobileDataRecovery("Checking connectivity recovery");
+                            return;
+                        }
                         // The pre-cycle request stays alive only so the UserService can
                         // observe actual cellular loss. Never restart forwarding from its
                         // restoration callback before the privileged operation completes.
@@ -388,6 +399,8 @@ public final class ProxyService extends Service {
         automaticWireGuardRestarts = 0;
         nextWireGuardRestartAtMillis = 0;
         wireGuardRecoveryPending = false;
+        ipCheckRetries = 0;
+        legacyProxyFailure = null;
         boolean started = false;
         String failure = null;
 
@@ -397,6 +410,7 @@ public final class ProxyService extends Service {
                 started = true;
             } catch (Exception exception) {
                 failure = "Legacy proxy: " + safeMessage(exception);
+                legacyProxyFailure = failure;
                 stopProxyServer();
             }
         }
@@ -418,7 +432,6 @@ public final class ProxyService extends Service {
 
         if (started) {
             serviceMessage = dataPlaneRunningMessage(network);
-            if (failure != null) serviceMessage += "  |  " + failure;
             resetRotationDeadline();
             ensureIpRotationDeadline();
             if (ipRotationAwaitingIpCheck) {
@@ -500,9 +513,6 @@ public final class ProxyService extends Service {
         if (!settings.isShizukuIpRotationEnabled()) {
             nextIpRotationAtMillis = 0;
             nextIpRotationElapsedRealtime = 0;
-            if (!ipRotationInProgress && !mobileDataController.isRecoveryRequired()) {
-                updateIdleIpRotationStatus();
-            }
             return;
         }
         if (nextIpRotationElapsedRealtime != 0) return;
@@ -732,7 +742,7 @@ public final class ProxyService extends Service {
                                 mobileDataController.isRecoveryRequired(),
                                 settings.isCellularOnly(),
                                 availability != null && availability.isReady(),
-                                ipRotationInProgress,
+                                ipRotationInProgress || ipRotationAwaitingIpCheck,
                                 ipRotationState));
         if (!decision.isAccepted()) return decision;
 
@@ -908,10 +918,11 @@ public final class ProxyService extends Service {
     }
 
     private void timeoutIpRotation(long generation) {
-        if (generation != ipRotationGeneration
-                || !ipRotationInProgress || !ipRotationAwaitingIpCheck) return;
-        completeFailedIpRotation(
-                "Cellular did not return in time; JustProxy will keep retrying", true);
+        if (generation != ipRotationGeneration || !ipRotationAwaitingIpCheck) return;
+        // The cellular request is still open, so forwarding resumes by itself when it returns.
+        completeFailedIpRotation(selectedNetwork == null
+                ? "Cellular did not return in time; JustProxy will keep retrying"
+                : "The public IP could not be checked in time", false);
     }
 
     private void completeFailedIpRotation(String message, boolean resumeNetwork) {
@@ -1013,6 +1024,8 @@ public final class ProxyService extends Service {
         nextWireGuardRestartAtMillis = 0;
         wireGuardRecoveryPending = false;
         stopWireGuardGateway();
+        // The previous profile's handshake says nothing about the new one.
+        lastWireGuardHandshakeMillis = 0;
         try {
             wireGuardProfileConfigured = wireGuardPeerStore.load().isPresent();
         } catch (RuntimeException exception) {
@@ -1115,6 +1128,17 @@ public final class ProxyService extends Service {
     private void finishPublicIpCheck(long generation, String previous, String publicIp,
                                      IOException error) {
         boolean current = desiredRunning && generation == ipCheckGeneration;
+        if (current && error != null && ipCheckRetries < MAX_IP_CHECK_RETRIES) {
+            // DNS and routing often need a moment after a cellular network returns.
+            ipCheckRetries++;
+            serviceMessage = "Public IP check failed; trying again";
+            if (!finishAndRetryPendingPublicIpCheck()) {
+                worker.schedule(this::checkPublicIp, 5, TimeUnit.SECONDS);
+                updateStatus();
+            }
+            return;
+        }
+        if (current) ipCheckRetries = 0;
         boolean completesIpRotation = current && ipRotationAwaitingIpCheck;
         if (current && error == null) {
             analyticsStore.recordPublicIp(publicIp);
@@ -1188,8 +1212,26 @@ public final class ProxyService extends Service {
             }
         }
         updateStatus();
-        if (wakeLock != null && desiredRunning && !wakeLock.isHeld()) acquireWakeLock();
-        if (++notificationTick % 5 == 0 && desiredRunning) updateNotification();
+        notificationTick++;
+        // Renew the wake lock before it runs out. Once it has, the phone may sleep before the
+        // next tick, and then nothing would wake it for the traffic or the schedules.
+        if (desiredRunning && (!wakeLock.isHeld() || notificationTick % 60 == 0)) {
+            acquireWakeLock();
+        }
+        if (notificationTick % 5 == 0 && desiredRunning) {
+            checkDefaultNetworkChange();
+            updateNotification();
+        }
+    }
+
+    /** Without cellular-only egress the public IP changes whenever Android switches networks. */
+    private void checkDefaultNetworkChange() {
+        if (settings.isCellularOnly()) return;
+        Network current = cellularNetworkManager.getDefaultNetwork();
+        if (current == null || current.equals(lastDefaultNetwork)) return;
+        boolean switched = lastDefaultNetwork != null;
+        lastDefaultNetwork = current;
+        if (switched && anyDataPlaneRunning()) checkPublicIp();
     }
 
     private void safeTick() {
@@ -1221,13 +1263,16 @@ public final class ProxyService extends Service {
                 || serviceMessage.startsWith("Control API")
                 || serviceMessage.startsWith("Cellular request failed")
                 || serviceMessage.startsWith("Service monitor failed")
-                || mobileDataController.isRecoveryRequired()
+                || !ipRotationInProgress && mobileDataController.isRecoveryRequired()
                 || isWireGuardErrorMessage(wireGuardMessage)
                 ? ProxyStatus.State.ERROR : ProxyStatus.State.PAUSED;
         String address = settings.isLanAccessEnabled() ? "0.0.0.0" : "127.0.0.1";
         String egress = settings.isCellularOnly() ? "Cellular only" : "System default";
         WireGuardGatewayStatus wireGuardStatus = buildWireGuardStatus(wireGuardStats);
-        STATUS.set(new ProxyStatus(state, serviceMessage, address, settings.getPort(), egress,
+        String message = legacyProxyFailure == null || state != ProxyStatus.State.RUNNING
+                ? serviceMessage : serviceMessage + "  |  " + legacyProxyFailure;
+        ProxyStatus previous = STATUS.getAndSet(new ProxyStatus(
+                state, message, address, settings.getPort(), egress,
                 summary.getCurrentPublicIp(),
                 runTotals.uploadedBytesWith(stats, wireGuardStats),
                 runTotals.downloadedBytesWith(stats, wireGuardStats),
@@ -1238,6 +1283,7 @@ public final class ProxyService extends Service {
                 summary.getLifetimeSessionCount(), summary.getPublicIpChangeCount(),
                 desiredRunning ? startedAtMillis : 0, nextRotationAtMillis,
                 wireGuardStatus, buildIpRotationStatus()));
+        if (previous.state != state) updateNotification();
     }
 
     private IpRotationStatus buildIpRotationStatus() {
@@ -1488,7 +1534,7 @@ public final class ProxyService extends Service {
     }
 
     private void acquireWakeLock() {
-        if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(10 * 60_000L);
+        if (wakeLock != null) wakeLock.acquire(10 * 60_000L);
     }
 
     private void releaseWakeLock() {
@@ -1573,7 +1619,7 @@ public final class ProxyService extends Service {
 
     private void startInForeground(String message) {
         serviceMessage = message;
-        Notification notification = buildNotification();
+        Notification notification = buildNotification("JustProxy", message);
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIFICATION_ID, notification,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
@@ -1583,20 +1629,25 @@ public final class ProxyService extends Service {
     }
 
     private void updateNotification() {
-        if (desiredRunning) notificationManager.notify(NOTIFICATION_ID, buildNotification());
+        if (!desiredRunning) return;
+        ProxyStatus status = STATUS.get();
+        notificationManager.notify(NOTIFICATION_ID, buildNotification(
+                "JustProxy - " + status.state.name().toLowerCase(Locale.ROOT), status.message));
     }
 
-    private Notification buildNotification() {
-        ProxyStatus status = STATUS.get();
+    private Notification buildNotification(String title, String message) {
+        // The same intent as the launcher icon: brings the open screen back as it is.
         Intent openIntent = new Intent(this, MainActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                .setAction(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         PendingIntent open = PendingIntent.getActivity(this, 10, openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_justproxy_notification)
                 .setColor(getColor(R.color.teal_dark))
-                .setContentTitle("JustProxy - " + status.state.name().toLowerCase(Locale.ROOT))
-                .setContentText(serviceMessage)
+                .setContentTitle(title)
+                .setContentText(message)
                 .setContentIntent(open)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setOnlyAlertOnce(true)
@@ -1746,6 +1797,8 @@ public final class ProxyService extends Service {
                         .put("previous_ip", valueOrNull(status.publicIp))
                         .put("ip_changed", JSONObject.NULL)
                         .put("manual_carrier_reset_required", true)
+                        .put("reason", accepted ? JSONObject.NULL
+                                : IpRotationAdmissionCoordinator.REASON_NOT_RUNNING)
                         .put("message", accepted
                                 ? "Sessions will reconnect and the public IP will be checked"
                                 : "Proxy is not running")
@@ -1787,13 +1840,20 @@ public final class ProxyService extends Service {
         }
 
         @Override public String checkIpJson() {
-            boolean accepted = desiredRunning;
+            boolean running = desiredRunning;
+            boolean accepted = running
+                    && (!settings.isCellularOnly() || selectedNetwork != null);
             if (accepted) execute(ProxyService.this::checkPublicIp);
             try {
                 return new JSONObject()
                         .put("accepted", accepted)
-                        .put("message", accepted
-                                ? "Public IP check scheduled" : "Proxy is not running")
+                        .put("action", accepted ? "ip_check_scheduled" : "none")
+                        .put("reason", accepted ? JSONObject.NULL
+                                : running ? "cellular_unavailable"
+                                : IpRotationAdmissionCoordinator.REASON_NOT_RUNNING)
+                        .put("message", accepted ? "Public IP check scheduled"
+                                : running ? "Waiting for a cellular network"
+                                : "Proxy is not running")
                         .toString();
             } catch (JSONException exception) {
                 return jsonFailure();

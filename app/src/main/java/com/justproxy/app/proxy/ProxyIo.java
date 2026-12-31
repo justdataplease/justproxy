@@ -13,6 +13,8 @@ import java.util.concurrent.CountDownLatch;
 
 final class ProxyIo {
     private static final int COPY_BUFFER_BYTES = 16 * 1024;
+    /** One address that does not answer must not use up the client's patience. */
+    private static final int NEXT_ADDRESS_TIMEOUT_MILLIS = 4_000;
 
     private ProxyIo() {}
 
@@ -47,11 +49,18 @@ final class ProxyIo {
         InetAddress[] addresses = DestinationPolicy.resolveAllowed(
                 config, host, literalAddress, port);
         IOException lastFailure = null;
-        for (InetAddress address : addresses) {
+        for (int index = 0; index < addresses.length; index++) {
+            if (session.getRequestedCloseReason() != null) {
+                throw new IOException("session closed while connecting");
+            }
+            InetAddress address = addresses[index];
+            int timeoutMillis = config.getConnectTimeoutMillis();
+            if (index < addresses.length - 1) {
+                timeoutMillis = Math.min(timeoutMillis, NEXT_ADDRESS_TIMEOUT_MILLIS);
+            }
             Socket socket = null;
             try {
-                socket = config.getOutboundConnector().connect(
-                        address, port, config.getConnectTimeoutMillis());
+                socket = config.getOutboundConnector().connect(address, port, timeoutMillis);
                 if (socket == null || !socket.isConnected()) {
                     throw new IOException("outbound connector returned an unconnected socket");
                 }
@@ -155,7 +164,7 @@ final class ProxyIo {
                 try {
                     read = input.read(buffer);
                 } catch (SocketTimeoutException timeout) {
-                    if (session.isIdle(System.currentTimeMillis(), idleTimeoutMillis)) {
+                    if (session.isIdle(idleTimeoutMillis)) {
                         throw timeout;
                     }
                     continue;
